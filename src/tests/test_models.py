@@ -285,6 +285,23 @@ def test_update_yaml_recursive_none_does_not_overwrite():
     assert target["address"] == "0xABCD"
 
 
+def test_update_yaml_recursive_allows_clearing_staking_contract_address():
+    """Unstake persistence must clear an obsolete staking contract address."""
+    target = {
+        "staking_contract_address": "0xABCD",
+        "service_owner_multisig_address": "0x1234",
+    }
+    source = {
+        "staking_contract_address": None,
+        "service_owner_multisig_address": None,
+    }
+
+    _update_yaml_recursive(target, source)
+
+    assert target["staking_contract_address"] is None
+    assert target["service_owner_multisig_address"] == "0x1234"
+
+
 def test_update_yaml_recursive_non_none_overwrites():
     """A non-None source value MUST overwrite a non-None target value."""
     target = {"address": "0xOLD", "count": 1}

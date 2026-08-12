@@ -24,12 +24,18 @@ def _update_yaml_recursive(target: Dict, source: Dict) -> None:
 
     This preserves comments and structure in the target map.
     Skips None values in source when target already has a non-None value,
-    preventing fields (e.g. addresses) from being overwritten with None.
+    preventing fields (e.g. owner addresses) from being overwritten with None.
+    ``staking_contract_address`` is intentionally clearable so unstake persists.
     """
     for key, value in source.items():
         if isinstance(value, dict) and key in target and isinstance(target[key], dict):
             _update_yaml_recursive(target[key], value)
-        elif value is None and key in target and target[key] is not None:
+        elif (
+            value is None
+            and key != "staking_contract_address"
+            and key in target
+            and target[key] is not None
+        ):
             continue  # don't overwrite non-None with None
         else:
             target[key] = value
@@ -462,10 +468,12 @@ class Config(StorableModel):
         If raw data was loaded for this plugin, it will be hydrated into the model.
         If no data exists, creates default config and persists to file.
 
-        IMPORTANT: Never overwrites existing non-None values with defaults.
+        IMPORTANT: Never overwrites existing non-None values with defaults,
+        except for an explicitly cleared service staking contract.
         When hydrating from raw YAML data, the YAML values take priority.
         When creating defaults for a new plugin, existing YAML data on disk
-        is preserved via _update_yaml_recursive (None never overwrites non-None).
+        is preserved via _update_yaml_recursive (other None values never overwrite
+        non-None values).
 
         Only persists to disk when the hydrated model introduces new default
         fields not present in the original data, avoiding unnecessary writes
