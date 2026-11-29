@@ -6,6 +6,10 @@ on:
       - "v*"
   workflow_dispatch:
 
+env:
+  # ubuntu-latest ships Python 3.14, for which coincurve has no wheel; match local dev.
+  UV_PYTHON: "3.12"
+
 jobs:
   quality-security:
     name: Quality & Security
