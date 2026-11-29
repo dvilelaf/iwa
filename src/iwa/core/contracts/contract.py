@@ -60,26 +60,27 @@ class ContractInstance:
         self.address = EthereumAddress(address)
         self.abi = None
         self.chain_interface = ChainInterfaces().get(chain_name)
+        self._load_abi(self.abi_path)
+        self._contract_cache = None
 
-        # Check global cache first
-        cache_key = str(self.abi_path)
+    def _load_abi(self, abi_path: Path) -> None:
+        """Load the ABI and error selectors from a file, using the global cache."""
+        cache_key = str(abi_path)
         if cache_key in _ABI_CACHE:
             self.abi = _ABI_CACHE[cache_key]["abi"]
             self.error_selectors = _ABI_CACHE[cache_key]["selectors"]
+            return
+
+        with open(abi_path, "r", encoding="utf-8") as abi_file:
+            contract_abi = json.load(abi_file)
+
+        if isinstance(contract_abi, dict) and "abi" in contract_abi:
+            self.abi = contract_abi.get("abi")
         else:
-            with open(self.abi_path, "r", encoding="utf-8") as abi_file:
-                contract_abi = json.load(abi_file)
+            self.abi = contract_abi
 
-                if isinstance(contract_abi, dict) and "abi" in contract_abi:
-                    self.abi = contract_abi.get("abi")
-                else:
-                    self.abi = contract_abi
-
-            self.error_selectors = self.load_error_selectors()
-            # Store in global cache
-            _ABI_CACHE[cache_key] = {"abi": self.abi, "selectors": self.error_selectors}
-
-        self._contract_cache = None
+        self.error_selectors = self.load_error_selectors()
+        _ABI_CACHE[cache_key] = {"abi": self.abi, "selectors": self.error_selectors}
 
     @property
     def contract(self) -> Contract:

@@ -33,8 +33,8 @@ The staking contract checks that:
 import math
 import time
 from datetime import datetime, timezone
-from enum import Enum
-from typing import Dict, List, Optional, Union
+from enum import Enum, IntEnum
+from typing import Dict, List, Optional, Tuple, Union
 
 from loguru import logger
 
@@ -42,6 +42,47 @@ from iwa.core.contracts.contract import ContractInstance
 from iwa.core.types import EthereumAddress
 from iwa.plugins.olas.contracts.activity_checker import ActivityCheckerContract
 from iwa.plugins.olas.contracts.base import OLAS_ABI_PATH
+
+# StakingToken v0.4.0 changed the ServiceStaked/ServiceUnstaked/RewardClaimed event
+# signatures, added rewardDistributionInfo to ServiceInfo and overloaded stake().
+STAKING_V040_ABI_PATH = OLAS_ABI_PATH / "staking_v040.json"
+REWARD_DISTRIBUTION_MIN_VERSION = (0, 4, 0)
+_VERSION_ABI = [
+    {
+        "name": "VERSION",
+        "type": "function",
+        "stateMutability": "view",
+        "inputs": [],
+        "outputs": [{"name": "", "type": "string"}],
+    }
+]
+
+# Detected implementation versions, keyed by (chain_name, lowercase address).
+_STAKING_VERSION_CACHE: Dict[Tuple[str, str], Optional[str]] = {}
+
+
+def clear_staking_version_cache() -> None:
+    """Clear the detected staking version cache (mainly for testing)."""
+    _STAKING_VERSION_CACHE.clear()
+
+
+def parse_version(version: Optional[str]) -> Tuple[int, ...]:
+    """Parse a "major.minor.patch" string; unparseable values count as (0,)."""
+    if not isinstance(version, str):
+        return (0,)
+    try:
+        return tuple(int(part) for part in version.strip().split("."))
+    except ValueError:
+        return (0,)
+
+
+class RewardDistributionType(IntEnum):
+    """Reward receivers in StakingToken v0.4.0+ (first 8 bits of rewardDistributionInfo)."""
+
+    PROPORTIONAL = 0  # Split between agent operators and service owner (stake(uint256) default)
+    SERVICE_OWNER = 1
+    SERVICE_MULTISIG = 2  # Pre-0.4.0 behaviour
+    CUSTOM = 3
 
 
 class StakingState(Enum):
@@ -79,8 +120,67 @@ class StakingContract(ContractInstance):
         self.chain_name = chain_name
         self._contract_params_cache: Dict[str, int] = {}
 
+        # Implementation version is read lazily (no RPC in __init__).
+        self._version: Optional[str] = None
+        self._version_checked = False
+
         self._activity_checker: Optional[ActivityCheckerContract] = None
         self._activity_checker_address: Optional[EthereumAddress] = None
+
+    def _read_version(self) -> Optional[str]:
+        """Call VERSION() with a minimal ABI (bypasses the ABI selection below)."""
+        web3 = self.chain_interface.web3._web3
+        probe = web3.eth.contract(address=str(self.address), abi=_VERSION_ABI)
+        return self.chain_interface.with_retry(
+            lambda: probe.functions.VERSION().call(),
+            operation_name=f"call VERSION on {self.name}",
+        )
+
+    def _detect_version(self) -> Optional[str]:
+        """Read the implementation VERSION once per contract; None if unavailable.
+
+        Only successful reads are cached, so a transient RPC error is retried later.
+        """
+        key = (self.chain_name, str(self.address).lower())
+        if key in _STAKING_VERSION_CACHE:
+            return _STAKING_VERSION_CACHE[key]
+        try:
+            version = self._read_version()
+        except Exception as e:
+            logger.debug(f"[Staking] VERSION() unavailable on {self.address}: {e}")
+            return None
+        if not isinstance(version, str):
+            return None
+        _STAKING_VERSION_CACHE[key] = version
+        return version
+
+    def _resolve_version(self) -> None:
+        """Detect the version and switch to the v0.4.0 ABI when it applies."""
+        self._version_checked = True
+        self._version = self._detect_version()
+        if parse_version(self._version) >= REWARD_DISTRIBUTION_MIN_VERSION:
+            self._load_abi(STAKING_V040_ABI_PATH)
+
+    @property
+    def version(self) -> Optional[str]:
+        """Implementation VERSION() string, e.g. "0.4.0"; None if it could not be read."""
+        if not self._version_checked:
+            self._resolve_version()
+        return self._version
+
+    @property
+    def contract(self):
+        """Web3 contract bound to the ABI that matches the implementation version."""
+        if not self._version_checked:
+            self._resolve_version()
+        return super().contract
+
+    @property
+    def supports_reward_distribution(self) -> bool:
+        """Whether the contract is StakingToken v0.4.0+ (configurable reward receivers)."""
+        if not self._version_checked:
+            self._resolve_version()
+        return parse_version(self._version) >= REWARD_DISTRIBUTION_MIN_VERSION
 
     def get_requirements(self) -> Dict[str, Union[str, int]]:
         """Get the contract requirements for token and deposits.
@@ -148,6 +248,7 @@ class StakingContract(ContractInstance):
             result = result[0]
 
         try:
+            # v0.4.0+ appends rewardDistributionInfo; the first six fields are unchanged.
             (
                 multisig_address,
                 owner_address,
@@ -155,8 +256,8 @@ class StakingContract(ContractInstance):
                 ts_start,
                 accrued_reward,
                 inactivity,
-            ) = result
-        except ValueError as e:
+            ) = tuple(result)[:6]
+        except (TypeError, ValueError) as e:
             # Try to log useful info if unpacking fails
             logger.error(
                 f"[Staking] Unpacking failed. Result type: {type(result)}, Result: {result}"
@@ -384,12 +485,25 @@ class StakingContract(ContractInstance):
         from_address: EthereumAddress,
         service_id: int,
     ) -> Optional[Dict]:
-        """Prepare a stake transaction."""
+        """Prepare a stake transaction.
+
+        On v0.4.0+ contracts, stake(uint256) sends rewards to the agent operators and the
+        service owner. iwa always stakes with rewards paid to the service multisig, as on
+        older contracts, so claim and drain keep working the same way.
+        """
+        if self.version is None:
+            # Detection may have failed on a transient RPC error; never guess silently.
+            self._resolve_version()
+            if not self.supports_reward_distribution:
+                logger.warning(
+                    f"[Staking] Could not read VERSION() of {self.address}; using stake(uint256)"
+                )
+        method_kwargs: Dict[str, int] = {"serviceId": service_id}
+        if self.supports_reward_distribution:
+            method_kwargs["rewardDistributionInfo"] = int(RewardDistributionType.SERVICE_MULTISIG)
         tx = self.prepare_transaction(
             method_name="stake",
-            method_kwargs={
-                "serviceId": service_id,
-            },
+            method_kwargs=method_kwargs,
             tx_params={"from": from_address},
         )
         return tx
@@ -444,9 +558,9 @@ class StakingContract(ContractInstance):
 
         """
         service_info = self.call("mapServiceInfo", service_id)
-        # mapServiceInfo returns (multisig, owner, nonces, tsStart, reward, inactivity)
-        # reward is at index 4 (0-indexed)
-        return service_info[4] if len(service_info) > 4 else 0
+        # The public getter skips the nonces array: (multisig, owner, tsStart, reward,
+        # inactivity[, rewardDistributionInfo]), so reward is at index 3.
+        return service_info[3] if len(service_info) > 3 else 0
 
     def is_checkpoint_needed(self, grace_period_seconds: int = 600) -> bool:
         """Check if the checkpoint needs to be called.

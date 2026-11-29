@@ -96,7 +96,12 @@ def test_staking_prepare_transactions(mock_staking):
 
 def test_staking_get_accrued_rewards(mock_staking):
     """Test get_accrued_rewards from mapServiceInfo."""
-    mock_staking.call.return_value = ("0x1", "0x2", (1, 2), 1000, 999, 0)
+    # The public getter omits the nonces array: (multisig, owner, tsStart, reward, inactivity)
+    mock_staking.call.return_value = ("0x1", "0x2", 1000, 999, 0)
+    assert mock_staking.get_accrued_rewards(1) == 999
+
+    # v0.4.0 appends rewardDistributionInfo
+    mock_staking.call.return_value = ("0x1", "0x2", 1000, 999, 0, 2)
     assert mock_staking.get_accrued_rewards(1) == 999
 
     mock_staking.call.return_value = ("0x1",)  # Too short

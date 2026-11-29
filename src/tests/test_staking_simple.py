@@ -399,9 +399,9 @@ class TestGetAccruedRewards:
     """Test get_accrued_rewards method."""
 
     def test_extracts_reward_from_service_info(self, mock_staking_contract):
-        # mapServiceInfo returns (multisig, owner, nonces, tsStart, reward, inactivity)
+        # The public getter omits nonces: (multisig, owner, tsStart, reward, inactivity)
         mock_staking_contract.call = MagicMock(
-            return_value=(ADDR_MULTISIG, ADDR_OWNER, (10, 5), 1000, 750, 0)
+            return_value=(ADDR_MULTISIG, ADDR_OWNER, 1000, 750, 0)
         )
 
         result = mock_staking_contract.get_accrued_rewards(1)

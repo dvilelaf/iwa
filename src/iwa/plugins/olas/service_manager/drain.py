@@ -112,8 +112,12 @@ class DrainManagerMixin:
         claimed_amount = claimable_rewards  # Default to estimated
         for event in events:
             if event["name"] == "RewardClaimed":
-                # RewardClaimed event has 'amount' or 'reward' field
-                claimed_amount = event["args"].get("amount", event["args"].get("reward", claimed_amount))
+                args = event["args"]
+                if "rewardAmounts" in args:
+                    # StakingToken v0.4.0+: reward split across receivers
+                    claimed_amount = sum(args["rewardAmounts"])
+                else:
+                    claimed_amount = args.get("amount", args.get("reward", claimed_amount))
                 break
         else:
             logger.warning("RewardClaimed event not found, using estimated amount")
